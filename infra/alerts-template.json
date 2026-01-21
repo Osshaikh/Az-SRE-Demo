@@ -1,0 +1,176 @@
+{
+    "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+    "contentVersion": "1.0.0.0",
+    "parameters": {
+        "workspaceId": {
+            "type": "string",
+            "defaultValue": "/subscriptions/841cd92b-a9d9-46f9-81ff-2bbce559e79f/resourceGroups/AI/providers/Microsoft.OperationalInsights/workspaces/bfl-sre-logs"
+        },
+        "actionGroupId": {
+            "type": "string",
+            "defaultValue": "/subscriptions/841cd92b-a9d9-46f9-81ff-2bbce559e79f/resourceGroups/AI/providers/Microsoft.Insights/actionGroups/bfl-sre-action-group"
+        }
+    },
+    "resources": [
+        {
+            "type": "Microsoft.Insights/scheduledQueryRules",
+            "apiVersion": "2023-03-15-preview",
+            "name": "sre-demo-pod-restart-alert",
+            "location": "eastus2",
+            "properties": {
+                "displayName": "SRE Demo - Pod Restart Alert",
+                "description": "Alert when pods in sre-demo namespace have high restart count",
+                "severity": 2,
+                "enabled": true,
+                "evaluationFrequency": "PT5M",
+                "scopes": ["[parameters('workspaceId')]"],
+                "windowSize": "PT15M",
+                "criteria": {
+                    "allOf": [
+                        {
+                            "query": "KubePodInventory | where Namespace == 'sre-demo' | where ContainerRestartCount > 3 | summarize RestartCount = sum(ContainerRestartCount) by Name, ContainerName | where RestartCount > 0",
+                            "timeAggregation": "Count",
+                            "operator": "GreaterThan",
+                            "threshold": 0,
+                            "failingPeriods": {
+                                "numberOfEvaluationPeriods": 1,
+                                "minFailingPeriodsToAlert": 1
+                            }
+                        }
+                    ]
+                },
+                "actions": {
+                    "actionGroups": ["[parameters('actionGroupId')]"]
+                }
+            }
+        },
+        {
+            "type": "Microsoft.Insights/scheduledQueryRules",
+            "apiVersion": "2023-03-15-preview",
+            "name": "sre-demo-app-error-alert",
+            "location": "eastus2",
+            "properties": {
+                "displayName": "SRE Demo - Application Error Alert",
+                "description": "Alert on application errors in sre-demo namespace",
+                "severity": 2,
+                "enabled": true,
+                "evaluationFrequency": "PT5M",
+                "scopes": ["[parameters('workspaceId')]"],
+                "windowSize": "PT15M",
+                "criteria": {
+                    "allOf": [
+                        {
+                            "query": "ContainerLog | where LogEntrySource == 'stderr' | where _ResourceId contains 'bfl-sre-aks' | where LogEntry contains 'error' or LogEntry contains 'Error' or LogEntry contains 'ERROR' or LogEntry contains 'exception' or LogEntry contains 'Exception' | summarize ErrorCount = count() by ContainerID, LogEntrySource",
+                            "timeAggregation": "Count",
+                            "operator": "GreaterThan",
+                            "threshold": 5,
+                            "failingPeriods": {
+                                "numberOfEvaluationPeriods": 1,
+                                "minFailingPeriodsToAlert": 1
+                            }
+                        }
+                    ]
+                },
+                "actions": {
+                    "actionGroups": ["[parameters('actionGroupId')]"]
+                }
+            }
+        },
+        {
+            "type": "Microsoft.Insights/scheduledQueryRules",
+            "apiVersion": "2023-03-15-preview",
+            "name": "sre-demo-pod-failed-alert",
+            "location": "eastus2",
+            "properties": {
+                "displayName": "SRE Demo - Pod Failed Alert",
+                "description": "Alert when pods fail or crash in sre-demo namespace",
+                "severity": 1,
+                "enabled": true,
+                "evaluationFrequency": "PT1M",
+                "scopes": ["[parameters('workspaceId')]"],
+                "windowSize": "PT5M",
+                "criteria": {
+                    "allOf": [
+                        {
+                            "query": "KubePodInventory | where Namespace == 'sre-demo' | where PodStatus in ('Failed', 'Unknown') or ContainerStatus in ('Waiting', 'Terminated') | summarize FailedCount = count() by Name, PodStatus, ContainerStatus",
+                            "timeAggregation": "Count",
+                            "operator": "GreaterThan",
+                            "threshold": 0,
+                            "failingPeriods": {
+                                "numberOfEvaluationPeriods": 1,
+                                "minFailingPeriodsToAlert": 1
+                            }
+                        }
+                    ]
+                },
+                "actions": {
+                    "actionGroups": ["[parameters('actionGroupId')]"]
+                }
+            }
+        },
+        {
+            "type": "Microsoft.Insights/scheduledQueryRules",
+            "apiVersion": "2023-03-15-preview",
+            "name": "sre-demo-container-oom-alert",
+            "location": "eastus2",
+            "properties": {
+                "displayName": "SRE Demo - Container OOM Alert",
+                "description": "Alert when containers are killed due to Out of Memory",
+                "severity": 1,
+                "enabled": true,
+                "evaluationFrequency": "PT5M",
+                "scopes": ["[parameters('workspaceId')]"],
+                "windowSize": "PT15M",
+                "criteria": {
+                    "allOf": [
+                        {
+                            "query": "KubeEvents | where Namespace == 'sre-demo' | where Reason == 'OOMKilled' or Message contains 'OOMKilled' | summarize OOMCount = count() by Name, Reason, Message",
+                            "timeAggregation": "Count",
+                            "operator": "GreaterThan",
+                            "threshold": 0,
+                            "failingPeriods": {
+                                "numberOfEvaluationPeriods": 1,
+                                "minFailingPeriodsToAlert": 1
+                            }
+                        }
+                    ]
+                },
+                "actions": {
+                    "actionGroups": ["[parameters('actionGroupId')]"]
+                }
+            }
+        },
+        {
+            "type": "Microsoft.Insights/scheduledQueryRules",
+            "apiVersion": "2023-03-15-preview",
+            "name": "sre-demo-high-response-time",
+            "location": "eastus2",
+            "properties": {
+                "displayName": "SRE Demo - High Response Time Alert",
+                "description": "Alert when application response time is high",
+                "severity": 3,
+                "enabled": true,
+                "evaluationFrequency": "PT5M",
+                "scopes": ["[parameters('workspaceId')]"],
+                "windowSize": "PT15M",
+                "criteria": {
+                    "allOf": [
+                        {
+                            "query": "ContainerLog | where _ResourceId contains 'bfl-sre-aks' | where LogEntry contains 'response_time' or LogEntry contains 'latency' | extend ResponseTime = extract('([0-9]+)ms', 1, LogEntry) | where isnotempty(ResponseTime) | where toint(ResponseTime) > 1000 | summarize SlowRequests = count() by bin(TimeGenerated, 5m)",
+                            "timeAggregation": "Count",
+                            "operator": "GreaterThan",
+                            "threshold": 10,
+                            "failingPeriods": {
+                                "numberOfEvaluationPeriods": 1,
+                                "minFailingPeriodsToAlert": 1
+                            }
+                        }
+                    ]
+                },
+                "actions": {
+                    "actionGroups": ["[parameters('actionGroupId')]"]
+                }
+            }
+        }
+    ]
+}

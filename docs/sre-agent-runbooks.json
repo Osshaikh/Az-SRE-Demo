@@ -1,0 +1,601 @@
+{
+  "name": "SRE Demo Incident Response Runbooks",
+  "version": "1.0.0",
+  "description": "Automated incident response plans for Azure SRE Agent (bfl-sre)",
+  "resourceGroup": "AI",
+  "aksCluster": "bfl-sre-aks",
+  "logAnalyticsWorkspace": "bfl-sre-logs",
+  "namespace": "sre-demo",
+  "runbooks": [
+    {
+      "id": "IRP-001",
+      "name": "Container OOM Kill Response",
+      "alertName": "sre-demo-container-oom-alert",
+      "severity": 1,
+      "description": "Respond to Out of Memory container kills",
+      "trigger": {
+        "type": "log-query",
+        "query": "KubeEvents | where Namespace == 'sre-demo' | where Reason == 'OOMKilled'"
+      },
+      "diagnostics": [
+        {
+          "step": 1,
+          "name": "Identify affected pod",
+          "type": "kusto-query",
+          "query": "KubePodInventory | where Namespace == 'sre-demo' | where ContainerStatus == 'Terminated' | project TimeGenerated, Name, ContainerName, ContainerRestartCount | order by TimeGenerated desc | take 10"
+        },
+        {
+          "step": 2,
+          "name": "Check memory trend",
+          "type": "kusto-query",
+          "query": "Perf | where ObjectName == 'K8SContainer' | where CounterName == 'memoryWorkingSetBytes' | where InstanceName contains 'sre-demo' | summarize AvgMemory = avg(CounterValue) by bin(TimeGenerated, 1m), InstanceName | order by TimeGenerated desc | take 30"
+        },
+        {
+          "step": 3,
+          "name": "Check resource limits",
+          "type": "kubectl",
+          "command": "kubectl get pod -n sre-demo -o jsonpath='{range .items[*]}{.metadata.name}{\"\\t\"}{.spec.containers[*].resources.limits.memory}{\"\\n\"}{end}'"
+        },
+        {
+          "step": 4,
+          "name": "Check memory leak indicators",
+          "type": "kusto-query",
+          "query": "ContainerLog | where _ResourceId contains 'bfl-sre-aks' | where LogEntry contains 'memory' or LogEntry contains 'heap' | order by TimeGenerated desc | take 20"
+        }
+      ],
+      "rootCauseAnalysis": {
+        "conditions": [
+          {
+            "pattern": "memory_increasing_steadily",
+            "cause": "Memory leak in application code",
+            "confidence": "high"
+          },
+          {
+            "pattern": "sudden_spike_before_oom",
+            "cause": "Large request or batch processing",
+            "confidence": "medium"
+          },
+          {
+            "pattern": "memory_limit_too_low",
+            "cause": "Under-provisioned container resources",
+            "confidence": "high"
+          }
+        ]
+      },
+      "mitigations": [
+        {
+          "phase": "immediate",
+          "actions": [
+            {
+              "name": "Restart affected pod",
+              "type": "kubectl",
+              "command": "kubectl delete pod ${POD_NAME} -n sre-demo",
+              "automated": true
+            }
+          ]
+        },
+        {
+          "phase": "short-term",
+          "actions": [
+            {
+              "name": "Increase memory limits",
+              "type": "kubectl",
+              "command": "kubectl set resources deployment/${DEPLOYMENT_NAME} -n sre-demo --limits=memory=512Mi",
+              "automated": false,
+              "requiresApproval": true
+            }
+          ]
+        },
+        {
+          "phase": "long-term",
+          "actions": [
+            {
+              "name": "Profile application memory",
+              "type": "manual",
+              "description": "Use profiling tools to identify memory leaks"
+            },
+            {
+              "name": "Implement VPA",
+              "type": "manual",
+              "description": "Configure Vertical Pod Autoscaler for automatic resource adjustment"
+            }
+          ]
+        }
+      ],
+      "escalation": {
+        "criteria": [
+          "OOM occurs more than 3 times in 1 hour",
+          "Multiple services affected",
+          "Unable to restart pod successfully"
+        ],
+        "contacts": ["sre-team@bajafin.com", "platform-oncall"]
+      }
+    },
+    {
+      "id": "IRP-002",
+      "name": "Pod Restart Alert Response",
+      "alertName": "sre-demo-pod-restart-alert",
+      "severity": 2,
+      "description": "Respond to excessive pod restarts",
+      "trigger": {
+        "type": "log-query",
+        "query": "KubePodInventory | where Namespace == 'sre-demo' | where ContainerRestartCount > 3"
+      },
+      "diagnostics": [
+        {
+          "step": 1,
+          "name": "Get restart timeline",
+          "type": "kusto-query",
+          "query": "KubePodInventory | where Namespace == 'sre-demo' | where ContainerRestartCount > 0 | project TimeGenerated, Name, ContainerName, ContainerRestartCount, ContainerStatus | order by TimeGenerated desc | take 20"
+        },
+        {
+          "step": 2,
+          "name": "Check crash events",
+          "type": "kusto-query",
+          "query": "KubeEvents | where Namespace == 'sre-demo' | where Reason in ('BackOff', 'Failed', 'Killing', 'Unhealthy') | project TimeGenerated, Name, Reason, Message | order by TimeGenerated desc | take 20"
+        },
+        {
+          "step": 3,
+          "name": "Get exit codes",
+          "type": "kubectl",
+          "command": "kubectl get pods -n sre-demo -o jsonpath='{range .items[*]}{.metadata.name}{\"\\t\"}{.status.containerStatuses[*].lastState.terminated.exitCode}{\"\\t\"}{.status.containerStatuses[*].lastState.terminated.reason}{\"\\n\"}{end}'"
+        },
+        {
+          "step": 4,
+          "name": "Check previous container logs",
+          "type": "kubectl",
+          "command": "kubectl logs ${POD_NAME} -n sre-demo --previous --tail=50"
+        }
+      ],
+      "rootCauseAnalysis": {
+        "exitCodeMapping": {
+          "0": "Voluntary shutdown - check liveness probe configuration",
+          "1": "General application error - review application logs",
+          "137": "SIGKILL (OOM) - see IRP-001 for memory issues",
+          "139": "SIGSEGV (Segmentation fault) - code bug",
+          "143": "SIGTERM - graceful termination requested"
+        }
+      },
+      "mitigations": [
+        {
+          "phase": "immediate",
+          "actions": [
+            {
+              "name": "Check rollout status",
+              "type": "kubectl",
+              "command": "kubectl rollout status deployment/${DEPLOYMENT_NAME} -n sre-demo",
+              "automated": true
+            },
+            {
+              "name": "Check pod conditions",
+              "type": "kubectl",
+              "command": "kubectl describe pod ${POD_NAME} -n sre-demo",
+              "automated": true
+            }
+          ]
+        },
+        {
+          "phase": "short-term",
+          "actions": [
+            {
+              "name": "Rollback deployment",
+              "type": "kubectl",
+              "command": "kubectl rollout undo deployment/${DEPLOYMENT_NAME} -n sre-demo",
+              "automated": false,
+              "requiresApproval": true,
+              "condition": "if_recent_deployment"
+            },
+            {
+              "name": "Adjust probe thresholds",
+              "type": "kubectl",
+              "command": "kubectl patch deployment ${DEPLOYMENT_NAME} -n sre-demo --type=json -p='[{\"op\": \"replace\", \"path\": \"/spec/template/spec/containers/0/livenessProbe/failureThreshold\", \"value\": 5}]'",
+              "automated": false,
+              "requiresApproval": true
+            }
+          ]
+        }
+      ],
+      "escalation": {
+        "criteria": [
+          "Restart rate exceeds 5 per 10 minutes",
+          "All replicas affected",
+          "Rollback doesn't resolve issue"
+        ]
+      }
+    },
+    {
+      "id": "IRP-003",
+      "name": "Pod Failed Alert Response",
+      "alertName": "sre-demo-pod-failed-alert",
+      "severity": 1,
+      "description": "Respond to failed or unknown pod status",
+      "trigger": {
+        "type": "log-query",
+        "query": "KubePodInventory | where Namespace == 'sre-demo' | where PodStatus in ('Failed', 'Unknown')"
+      },
+      "diagnostics": [
+        {
+          "step": 1,
+          "name": "Identify failed pods",
+          "type": "kubectl",
+          "command": "kubectl get pods -n sre-demo --field-selector=status.phase!=Running"
+        },
+        {
+          "step": 2,
+          "name": "Get pod details",
+          "type": "kubectl",
+          "command": "kubectl describe pod ${POD_NAME} -n sre-demo"
+        },
+        {
+          "step": 3,
+          "name": "Check scheduling events",
+          "type": "kusto-query",
+          "query": "KubeEvents | where Namespace == 'sre-demo' | where Reason in ('FailedScheduling', 'FailedMount', 'FailedAttachVolume', 'NodeNotReady') | project TimeGenerated, Name, Reason, Message | order by TimeGenerated desc"
+        },
+        {
+          "step": 4,
+          "name": "Check node health",
+          "type": "kubectl",
+          "command": "kubectl get nodes -o wide"
+        }
+      ],
+      "mitigations": [
+        {
+          "phase": "immediate",
+          "actions": [
+            {
+              "name": "Force delete stuck pod",
+              "type": "kubectl",
+              "command": "kubectl delete pod ${POD_NAME} -n sre-demo --grace-period=0 --force",
+              "automated": true,
+              "condition": "if_pod_stuck"
+            },
+            {
+              "name": "Restart deployment",
+              "type": "kubectl",
+              "command": "kubectl rollout restart deployment/${DEPLOYMENT_NAME} -n sre-demo",
+              "automated": true
+            }
+          ]
+        },
+        {
+          "phase": "short-term",
+          "actions": [
+            {
+              "name": "Scale cluster",
+              "type": "az-cli",
+              "command": "az aks scale -g AI -n bfl-sre-aks --node-count 3",
+              "automated": false,
+              "requiresApproval": true,
+              "condition": "if_resource_constraints"
+            },
+            {
+              "name": "Cordon problematic node",
+              "type": "kubectl",
+              "command": "kubectl cordon ${NODE_NAME}",
+              "automated": false,
+              "condition": "if_node_issues"
+            }
+          ]
+        }
+      ],
+      "escalation": {
+        "criteria": [
+          "More than 50% of replicas failed",
+          "Node-level issues detected",
+          "Unable to reschedule pods"
+        ]
+      }
+    },
+    {
+      "id": "IRP-004",
+      "name": "Application Error Alert Response",
+      "alertName": "sre-demo-app-error-alert",
+      "severity": 2,
+      "description": "Respond to application errors in logs",
+      "trigger": {
+        "type": "log-query",
+        "query": "ContainerLog | where LogEntrySource == 'stderr' | where LogEntry contains 'error' or LogEntry contains 'exception'"
+      },
+      "diagnostics": [
+        {
+          "step": 1,
+          "name": "Identify error patterns",
+          "type": "kusto-query",
+          "query": "ContainerLog | where _ResourceId contains 'bfl-sre-aks' | where LogEntry contains 'error' or LogEntry contains 'exception' | extend ErrorType = extract('(\\\\w+Error|\\\\w+Exception)', 1, LogEntry) | summarize Count = count() by ErrorType | order by Count desc | take 10"
+        },
+        {
+          "step": 2,
+          "name": "Get error details",
+          "type": "kusto-query",
+          "query": "ContainerLog | where _ResourceId contains 'bfl-sre-aks' | where LogEntry contains 'error' or LogEntry contains 'exception' | project TimeGenerated, ContainerID, LogEntry | order by TimeGenerated desc | take 50"
+        },
+        {
+          "step": 3,
+          "name": "Check error rate trend",
+          "type": "kusto-query",
+          "query": "ContainerLog | where _ResourceId contains 'bfl-sre-aks' | where LogEntry contains 'error' or LogEntry contains 'exception' | summarize ErrorCount = count() by bin(TimeGenerated, 5m) | order by TimeGenerated desc"
+        },
+        {
+          "step": 4,
+          "name": "Check service dependencies",
+          "type": "kubectl",
+          "command": "kubectl exec -it ${POD_NAME} -n sre-demo -- curl -s http://inventory-service:8080/health"
+        }
+      ],
+      "rootCauseAnalysis": {
+        "errorPatterns": {
+          "connection_refused": "Dependency service unavailable",
+          "timeout": "Network issues or slow dependency",
+          "500_error": "Application bug",
+          "null_pointer": "Missing data or bad input",
+          "auth_error": "Token expired or permissions issue",
+          "database_error": "DB connection or query issues"
+        }
+      },
+      "mitigations": [
+        {
+          "phase": "immediate",
+          "actions": [
+            {
+              "name": "Check dependency health",
+              "type": "kubectl",
+              "command": "kubectl get pods -n sre-demo",
+              "automated": true
+            }
+          ]
+        },
+        {
+          "phase": "short-term",
+          "actions": [
+            {
+              "name": "Rollback if recent deployment",
+              "type": "kubectl",
+              "command": "kubectl rollout undo deployment/${DEPLOYMENT_NAME} -n sre-demo",
+              "automated": false,
+              "requiresApproval": true
+            },
+            {
+              "name": "Restart dependency service",
+              "type": "kubectl",
+              "command": "kubectl rollout restart deployment/inventory-service -n sre-demo",
+              "automated": false,
+              "condition": "if_dependency_error"
+            }
+          ]
+        }
+      ],
+      "escalation": {
+        "criteria": [
+          "Error rate exceeds 10% of requests",
+          "Errors persist after rollback",
+          "Multiple services showing errors"
+        ]
+      }
+    },
+    {
+      "id": "IRP-005",
+      "name": "High Response Time Alert Response",
+      "alertName": "sre-demo-high-response-time",
+      "severity": 3,
+      "description": "Respond to high application latency",
+      "trigger": {
+        "type": "log-query",
+        "query": "ContainerLog | where LogEntry contains 'response_time' | where toint(extract('([0-9]+)ms', 1, LogEntry)) > 1000"
+      },
+      "diagnostics": [
+        {
+          "step": 1,
+          "name": "Identify slow endpoints",
+          "type": "kusto-query",
+          "query": "ContainerLog | where _ResourceId contains 'bfl-sre-aks' | where LogEntry contains 'Request completed' | extend Path = extract('\"path\":\"([^\"]+)\"', 1, LogEntry) | extend Duration = todouble(extract('([0-9.]+)s', 1, LogEntry)) | where isnotempty(Duration) | summarize AvgDuration = avg(Duration), Count = count() by Path | order by AvgDuration desc"
+        },
+        {
+          "step": 2,
+          "name": "Check resource utilization",
+          "type": "kubectl",
+          "command": "kubectl top pods -n sre-demo"
+        },
+        {
+          "step": 3,
+          "name": "Check CPU throttling",
+          "type": "kusto-query",
+          "query": "Perf | where ObjectName == 'K8SContainer' | where CounterName == 'cpuUsageNanoCores' | where InstanceName contains 'sre-demo' | summarize AvgCPU = avg(CounterValue) by InstanceName, bin(TimeGenerated, 5m) | order by AvgCPU desc"
+        }
+      ],
+      "mitigations": [
+        {
+          "phase": "immediate",
+          "actions": [
+            {
+              "name": "Scale up replicas",
+              "type": "kubectl",
+              "command": "kubectl scale deployment/${DEPLOYMENT_NAME} -n sre-demo --replicas=4",
+              "automated": true,
+              "condition": "if_resource_constrained"
+            }
+          ]
+        },
+        {
+          "phase": "short-term",
+          "actions": [
+            {
+              "name": "Increase resource limits",
+              "type": "kubectl",
+              "command": "kubectl set resources deployment/${DEPLOYMENT_NAME} -n sre-demo --limits=cpu=500m,memory=512Mi",
+              "automated": false,
+              "requiresApproval": true
+            },
+            {
+              "name": "Enable HPA",
+              "type": "kubectl",
+              "command": "kubectl autoscale deployment/${DEPLOYMENT_NAME} -n sre-demo --min=2 --max=10 --cpu-percent=70",
+              "automated": false
+            }
+          ]
+        }
+      ],
+      "escalation": {
+        "criteria": [
+          "P95 latency exceeds 5 seconds",
+          "Latency affects all replicas",
+          "Business SLA at risk"
+        ]
+      }
+    },
+    {
+      "id": "IRP-006",
+      "name": "Node CPU High Alert Response",
+      "alertName": "aks-node-cpu-high",
+      "severity": 2,
+      "description": "Respond to high node CPU usage",
+      "trigger": {
+        "type": "metric",
+        "metric": "node_cpu_usage_percentage",
+        "threshold": 80
+      },
+      "diagnostics": [
+        {
+          "step": 1,
+          "name": "Identify CPU-heavy pods",
+          "type": "kubectl",
+          "command": "kubectl top pods --all-namespaces --sort-by=cpu | head -20"
+        },
+        {
+          "step": 2,
+          "name": "Check node utilization",
+          "type": "kubectl",
+          "command": "kubectl top nodes"
+        },
+        {
+          "step": 3,
+          "name": "Check allocated resources",
+          "type": "kubectl",
+          "command": "kubectl describe nodes | grep -A10 'Allocated resources:'"
+        }
+      ],
+      "mitigations": [
+        {
+          "phase": "immediate",
+          "actions": [
+            {
+              "name": "Identify and restart CPU-heavy pod",
+              "type": "kubectl",
+              "command": "kubectl delete pod ${CPU_HEAVY_POD} -n ${NAMESPACE}",
+              "automated": false
+            }
+          ]
+        },
+        {
+          "phase": "short-term",
+          "actions": [
+            {
+              "name": "Scale out cluster",
+              "type": "az-cli",
+              "command": "az aks scale -g AI -n bfl-sre-aks --node-count 3",
+              "automated": false,
+              "requiresApproval": true
+            },
+            {
+              "name": "Enable cluster autoscaler",
+              "type": "az-cli",
+              "command": "az aks update -g AI -n bfl-sre-aks --enable-cluster-autoscaler --min-count 2 --max-count 5",
+              "automated": false,
+              "requiresApproval": true
+            }
+          ]
+        }
+      ],
+      "escalation": {
+        "criteria": [
+          "Multiple nodes at high CPU",
+          "Autoscaler at max capacity"
+        ]
+      }
+    },
+    {
+      "id": "IRP-007",
+      "name": "Node Memory High Alert Response",
+      "alertName": "aks-node-memory-high",
+      "severity": 2,
+      "description": "Respond to high node memory usage",
+      "trigger": {
+        "type": "metric",
+        "metric": "node_memory_working_set_percentage",
+        "threshold": 80
+      },
+      "diagnostics": [
+        {
+          "step": 1,
+          "name": "Identify memory-heavy pods",
+          "type": "kubectl",
+          "command": "kubectl top pods --all-namespaces --sort-by=memory | head -20"
+        },
+        {
+          "step": 2,
+          "name": "Check node memory allocation",
+          "type": "kubectl",
+          "command": "kubectl describe nodes | grep -A5 'Allocated resources:'"
+        },
+        {
+          "step": 3,
+          "name": "Check for memory pressure",
+          "type": "kubectl",
+          "command": "kubectl describe nodes | grep -A5 'Conditions:'"
+        }
+      ],
+      "mitigations": [
+        {
+          "phase": "immediate",
+          "actions": [
+            {
+              "name": "Restart memory-heavy pods",
+              "type": "kubectl",
+              "command": "kubectl delete pod ${MEMORY_HEAVY_POD} -n ${NAMESPACE}",
+              "automated": false
+            }
+          ]
+        },
+        {
+          "phase": "short-term",
+          "actions": [
+            {
+              "name": "Add nodes to cluster",
+              "type": "az-cli",
+              "command": "az aks scale -g AI -n bfl-sre-aks --node-count 3",
+              "automated": false,
+              "requiresApproval": true
+            },
+            {
+              "name": "Set memory limits on pods",
+              "type": "kubectl",
+              "command": "kubectl set resources deployment/${DEPLOYMENT_NAME} -n sre-demo --limits=memory=512Mi",
+              "automated": false
+            }
+          ]
+        }
+      ],
+      "escalation": {
+        "criteria": [
+          "Node evicting pods due to memory pressure",
+          "Autoscaler at max capacity",
+          "OOMKills occurring on node"
+        ]
+      }
+    }
+  ],
+  "commonQueries": {
+    "podHealth": "KubePodInventory | where Namespace == 'sre-demo' | project TimeGenerated, Name, PodStatus, ContainerStatus, ContainerRestartCount | order by TimeGenerated desc",
+    "recentEvents": "KubeEvents | where Namespace == 'sre-demo' | order by TimeGenerated desc | take 50",
+    "errorLogs": "ContainerLog | where _ResourceId contains 'bfl-sre-aks' | where LogEntry contains 'error' | order by TimeGenerated desc | take 50",
+    "resourceUsage": "Perf | where ObjectName == 'K8SContainer' | where InstanceName contains 'sre-demo' | summarize AvgCPU = avg(CounterValue) by CounterName, InstanceName | order by AvgCPU desc"
+  },
+  "commonCommands": {
+    "restartDeployment": "kubectl rollout restart deployment/${DEPLOYMENT} -n sre-demo",
+    "rollbackDeployment": "kubectl rollout undo deployment/${DEPLOYMENT} -n sre-demo",
+    "scaleDeployment": "kubectl scale deployment/${DEPLOYMENT} -n sre-demo --replicas=${REPLICAS}",
+    "forceDeletePod": "kubectl delete pod ${POD} -n sre-demo --grace-period=0 --force",
+    "getPodLogs": "kubectl logs ${POD} -n sre-demo --tail=100",
+    "getPreviousLogs": "kubectl logs ${POD} -n sre-demo --previous --tail=100"
+  }
+}

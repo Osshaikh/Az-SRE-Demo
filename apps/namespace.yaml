@@ -1,0 +1,39 @@
+# SRE Demo Namespace Configuration
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sre-demo
+  labels:
+    name: sre-demo
+    monitoring: enabled
+    sre-managed: "true"
+---
+# Resource Quota for the namespace
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: sre-demo-quota
+  namespace: sre-demo
+spec:
+  hard:
+    requests.cpu: "4"
+    requests.memory: 8Gi
+    limits.cpu: "8"
+    limits.memory: 16Gi
+    pods: "50"
+---
+# Limit Range for default resource limits
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: sre-demo-limits
+  namespace: sre-demo
+spec:
+  limits:
+    - default:
+        cpu: "500m"
+        memory: "512Mi"
+      defaultRequest:
+        cpu: "100m"
+        memory: "128Mi"
+      type: Container
